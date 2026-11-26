@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Operator Self-Fixed Case</title>
+<style>
+  *{box-sizing:border-box}body{margin:0;padding:18px 14px 40px;background:#f1f5f9;color:#1e293b;font-family:Segoe UI,system-ui,sans-serif}.wrap{max-width:560px;margin:0 auto}.hero{background:#1e293b;color:#fff;border-radius:16px;padding:22px;text-align:center;margin-bottom:16px}.icon{font-size:28px;margin-bottom:6px}.hero h1{font-size:20px;margin:0 0 6px}.hero p{font-size:13px;color:#cbd5e1;margin:0;line-height:1.5}.card{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:18px;margin-bottom:14px;box-shadow:0 2px 8px #0f172a0a}.field{margin-bottom:14px}.field:last-child{margin-bottom:0}label{display:block;font-size:13px;font-weight:700;margin-bottom:6px;color:#334155}.req{color:#dc2626}input,select,textarea{font:inherit;font-size:14px;color:#0f172a;width:100%;padding:11px 12px;border:1px solid #cbd5e1;border-radius:9px;background:#fff}textarea{min-height:100px;resize:vertical;line-height:1.5}input:focus,select:focus,textarea:focus{outline:2px solid #bfdbfe;border-color:#3b82f6}.dates{display:grid;grid-template-columns:1fr 1fr;gap:10px}.help{font-size:12px;color:#64748b;margin-top:5px;line-height:1.45}.submit{width:100%;border:0;border-radius:10px;background:#2563eb;color:#fff;font-size:15px;font-weight:800;padding:14px;cursor:pointer}.submit:disabled{opacity:.55;cursor:wait}.error{display:none;padding:11px 12px;border-radius:9px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;font-size:13px;margin-bottom:14px}.success{display:none;text-align:center}.badge{display:inline-block;border-radius:999px;background:#dcfce7;color:#166534;font:700 14px monospace;padding:9px 16px;margin:12px 0}.muted{font-size:13px;color:#64748b;line-height:1.55}.another{margin-top:14px;border:1px solid #cbd5e1;border-radius:9px;background:white;color:#334155;padding:10px 14px;font-weight:700;cursor:pointer}.upload{border:2px dashed #cbd5e1;background:#f8fafc;padding:20px;text-align:center;border-radius:10px;cursor:pointer;color:#475569}.upload:hover{border-color:#3b82f6;background:#eff6ff}.preview-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:10px}.preview{position:relative;aspect-ratio:1;border-radius:8px;overflow:hidden;background:#e2e8f0}.preview img{width:100%;height:100%;object-fit:cover}.preview button{position:absolute;right:5px;top:5px;border:0;border-radius:50%;width:24px;height:24px;background:#0f172acc;color:white;font-size:16px;cursor:pointer}.repair-option{display:flex;align-items:center;gap:10px;padding:11px;border:1px solid #e2e8f0;border-radius:9px;margin:8px 0;cursor:pointer}.repair-option input{width:18px;height:18px;padding:0;margin:0;accent-color:#2563eb}.repair-option span{font-weight:600}@media(max-width:440px){.dates{grid-template-columns:1fr}.card{padding:15px}}
+</style>
+</head>
+<body>
+<main class="wrap">
+  <header class="hero"><div class="icon">🛠️</div><h1>Report a Self-Fixed Case</h1><p>Report a machine issue that you repaired yourself. No login is needed.</p></header>
+  <div id="form-view">
+    <div id="error" class="error"></div>
+    <form id="case-form">
+      <section class="card">
+        <div class="field"><label for="operator">Your name <span class="req">*</span></label><input id="operator" required maxlength="120" autocomplete="name" placeholder="Enter your name"/></div>
+        <div class="field"><label for="location">Machine location <span class="req">*</span></label><select id="location" required><option value="">Loading locations…</option></select></div>
+        <div class="field"><label for="asset">Machine name <span class="req">*</span></label><select id="asset" required disabled><option value="">Select a location first…</option></select></div>
+      </section>
+      <section class="card">
+        <div class="field"><label for="problem">Problem <span class="req">*</span></label><textarea id="problem" required maxlength="3000" placeholder="Describe the issue"></textarea></div>
+        <div class="field"><label>Issue start and repaired time <span class="req">*</span></label><div class="dates">
+          <div><label for="started" style="font-weight:600">Issue started</label><input type="datetime-local" id="started" required/></div>
+          <div><label for="fixed" style="font-weight:600">Repaired at</label><input type="datetime-local" id="fixed" required/></div>
+        </div><div class="help">These times calculate downtime using the shift setting for that month.</div></div>
+      </section>
+      <section class="card">
+        <div class="field"><label>What did you fix? <span class="req">*</span></label>
+          <label class="repair-option"><input type="checkbox" name="repair-method" value="Temporary joint"/><span>Temporary joint</span></label>
+          <label class="repair-option"><input type="checkbox" name="repair-method" value="Change new fitting"/><span>Change new fitting</span></label>
+          <label class="repair-option"><input type="checkbox" name="repair-method" value="Change new tubing"/><span>Change new tubing</span></label>
+        </div>
+        <div class="field"><label for="repair-details">Additional repair details <span style="font-weight:400;color:#64748b">(optional)</span></label><textarea id="repair-details" maxlength="2000" placeholder="Add any other details about what you fixed"></textarea></div>
+      </section>
+      <section class="card">
+        <div class="field"><label>Photos <span style="font-weight:400;color:#64748b">(optional, up to 2)</span></label><label for="photos" class="upload">📷 Tap to take or select photos<br/><span class="help">Compressed to about 140 KB each before upload</span></label><input id="photos" type="file" accept="image/*" multiple capture="environment" style="display:none"/><div id="preview-grid" class="preview-grid"></div></div>
+      </section>
+      <button id="submit" class="submit" type="submit">Submit self-fixed case</button>
+    </form>
+  </div>
+  <section id="success" class="card success"><div style="font-size:38px">✅</div><h2 style="margin:8px 0">Case recorded</h2><p id="message" class="muted"></p><div id="wo" class="badge"></div><p class="muted">The case is now in the CMMS Work Order History.</p><button class="another" id="another">Report another case</button></section>
+</main>
+<script>
+const API='';
+const $=id=>document.getElementById(id);
+const localInputValue=date=>new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,16);
+let allAssets=[];let photos=[];
+const now=new Date();$('started').value=localInputValue(now);$('fixed').value=localInputValue(now);
+function populateMachines(location){
+  const select=$('asset');select.innerHTML='<option value="">Select a machine…</option>';
+  allAssets.filter(a=>(a.location||'No location set')===location).forEach(a=>{const option=document.createElement('option');option.value=a.id;option.textContent=`${a.name} (${a.asset_code||'No code'})`;select.appendChild(option);});
+  select.disabled=!location;
+}
+fetch(API+'/requests/assets').then(r=>{if(!r.ok)throw new Error('Could not load machines');return r.json();}).then(assets=>{
+  allAssets=assets;const locations=[...new Set(assets.map(a=>a.location||'No location set'))].sort((a,b)=>a==='No location set'?1:b==='No location set'?-1:a.localeCompare(b));
+  $('location').innerHTML='<option value="">Select a location…</option>';
+  locations.forEach(location=>{const option=document.createElement('option');option.value=location;option.textContent=location;$('location').appendChild(option);});
+}).catch(()=>{$('location').innerHTML='<option value="">Failed to load — refresh the page</option>';});
+$('location').addEventListener('change',()=>populateMachines($('location').value));
+
+function compressImage(file){return new Promise((resolve,reject)=>{
+  const reader=new FileReader();reader.onerror=()=>reject(new Error('Could not read '+file.name));
+  reader.onload=()=>{const image=new Image();image.onerror=()=>reject(new Error('Could not process '+file.name));image.onload=()=>{
+    const scale=Math.min(1,1000/Math.max(image.width,image.height));const canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(image.width*scale));canvas.height=Math.max(1,Math.round(image.height*scale));canvas.getContext('2d').drawImage(image,0,0,canvas.width,canvas.height);
+    let quality=.78,data=canvas.toDataURL('image/jpeg',quality);while(data.length*.75/1024>140&&quality>.25){quality-=.1;data=canvas.toDataURL('image/jpeg',quality);}
+    if(data.length*.75/1024>160){reject(new Error('Could not compress '+file.name+' below 160 KB. Please choose another photo.'));return;}
+    resolve({filename:file.name,data,size:Math.round(data.length*.75)});
+  };image.src=reader.result;};reader.readAsDataURL(file);
+});}
+function renderPhotos(){const grid=$('preview-grid');grid.innerHTML='';photos.forEach((photo,index)=>{const item=document.createElement('div');item.className='preview';const img=document.createElement('img');img.src=photo.data;img.alt=photo.filename;const button=document.createElement('button');button.type='button';button.textContent='×';button.setAttribute('aria-label','Remove '+photo.filename);button.onclick=()=>{photos.splice(index,1);renderPhotos();};item.append(img,button);grid.appendChild(item);});}
+$('photos').addEventListener('change',async event=>{
+  const selected=Array.from(event.target.files);event.target.value='';
+  if(photos.length+selected.length>2){$('error').textContent='You can upload up to 2 photos.';$('error').style.display='block';return;}
+  try{for(const file of selected){if(!file.type.startsWith('image/'))throw new Error(file.name+' is not an image');if(file.size>15*1024*1024)throw new Error(file.name+' is larger than 15 MB');photos.push(await compressImage(file));}renderPhotos();$('error').style.display='none';}
+  catch(error){$('error').textContent=error.message;$('error').style.display='block';}
+});
+$('case-form').addEventListener('submit',async event=>{
+  event.preventDefault();$('error').style.display='none';$('submit').disabled=true;$('submit').textContent='Submitting…';
+  try{
+    const payload={asset_id:$('asset').value,operator_name:$('operator').value.trim(),problem:$('problem').value.trim(),
+      started_at:new Date($('started').value).toISOString(),fixed_at:new Date($('fixed').value).toISOString(),
+      repair_methods:Array.from(document.querySelectorAll('input[name="repair-method"]:checked')).map(input=>input.value),
+      repair_details:$('repair-details').value.trim(),photos};
+    if(!payload.repair_methods.length)throw new Error('Select at least one repair option.');
+    const response=await fetch(API+'/self-fixed-cases/submit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    const data=await response.json().catch(()=>({}));if(!response.ok)throw new Error(data.detail||'Unable to submit the case');
+    $('message').textContent=data.message;$('wo').textContent=data.wo_number;$('form-view').style.display='none';$('success').style.display='block';
+  }catch(error){$('error').textContent=error.message;$('error').style.display='block';}
+  finally{$('submit').disabled=false;$('submit').textContent='Submit self-fixed case';}
+});
+$('another').addEventListener('click',()=>{$('case-form').reset();photos=[];renderPhotos();$('location').value='';populateMachines('');const d=new Date();$('started').value=localInputValue(d);$('fixed').value=localInputValue(d);$('success').style.display='none';$('form-view').style.display='block';});
+</script>
+</body>
+</html>

@@ -25,12 +25,49 @@ router = APIRouter(prefix="/analysis", tags=["analysis"], dependencies=[Depends(
 # shift-change gaps (06:30-08:30, 18:30-19:30) and the daily rest break
 # are excluded.
 MY_TZ_OFFSET = timedelta(hours=8)
+MONTHLY_SHIFT_SCHEDULES = {}
 
 
 def _shift_windows_for_day(day: datetime):
     """`day` is a naive datetime at 00:00 representing a Malaysia-local
     calendar date. Returns the 4 working windows for that date as naive-UTC
     (start, end) datetime pairs."""
+    configured = MONTHLY_SHIFT_SCHEDULES.get((day.year, day.month))
+    if configured:
+        def local_time(text, anchor, rollover=False):
+            hh, mm = map(int, text.split(":"))
+            value = day.replace(hour=hh, minute=mm)
+            if rollover and value < anchor:
+                value += timedelta(days=1)
+            return value
+
+        shifts = [("shift_start", "shift_end", 1)]
+        if configured.get("shift_count", 1) == 2:
+            shifts.append(("shift2_start", "shift2_end", 2))
+        windows_local = []
+        for start_key, end_key, shift_number in shifts:
+            start = local_time(configured[start_key], day)
+            end = local_time(configured[end_key], start, rollover=True)
+            breaks = []
+            for rest_number in (1, 2):
+                rest_start = configured.get(f"shift{shift_number}_rest{rest_number}_start")
+                rest_end = configured.get(f"shift{shift_number}_rest{rest_number}_end")
+                if rest_start and rest_end:
+                    bstart = local_time(rest_start, start, rollover=True)
+                    bend = local_time(rest_end, bstart, rollover=True)
+                    breaks.append((bstart, bend))
+            cursor = start
+            for bstart, bend in sorted(breaks):
+                if bstart >= end or bend <= cursor:
+                    continue
+                clipped_start, clipped_end = max(cursor, bstart), min(end, bend)
+                if clipped_start > cursor:
+                    windows_local.append((cursor, clipped_start))
+                if clipped_end > cursor:
+                    cursor = clipped_end
+            if end > cursor:
+                windows_local.append((cursor, end))
+        return [(s - MY_TZ_OFFSET, e - MY_TZ_OFFSET) for s, e in windows_local]
     is_friday = day.weekday() == 4  # Monday=0 ... Friday=4
     rest_start = day.replace(hour=13, minute=0) if is_friday else day.replace(hour=12, minute=30)
     rest_end   = day.replace(hour=14, minute=0) if is_friday else day.replace(hour=13, minute=30)
@@ -658,7 +695,7 @@ async def analyse_by_machine_timeline(
 async def get_uptime(
     year:  Optional[int] = Query(None, description="Year, defaults to current"),
     month: Optional[int] = Query(None, description="Month 1-12, defaults to current"),
-    hours_per_day: float = Query(19.0, description="Operating hours per day used in the uptime formula (Shift 1 9h + Shift 2 10h, after both rest breaks = 19h/day per the production schedule)"),
+    hours_per_day: Optional[float] = Query(None, description="Legacy operating hours per day override"),
     location: Optional[str] = Query(None, description="Filter by asset/production line location"),
     db: AsyncSession = Depends(get_db),
     _: User = Depends(get_current_user),
@@ -678,7 +715,17 @@ async def get_uptime(
     mo = month or now.month
 
     days_in_month = calendar.monthrange(yr, mo)[1]
-    total_available_hours = days_in_month * hours_per_day
+    monthly_schedule = MONTHLY_SHIFT_SCHEDULES.get((yr, mo))
+    if monthly_schedule:
+        from models import MonthlyShiftSchedule
+        schedule_row = (await db.execute(select(MonthlyShiftSchedule).where(
+            MonthlyShiftSchedule.year == yr, MonthlyShiftSchedule.month == mo
+        ))).scalar_one_or_none()
+        total_available_hours = schedule_row.operating_hours if schedule_row else days_in_month * (hours_per_day or 19.0)
+        effective_hours_per_day = round(total_available_hours / days_in_month, 2)
+    else:
+        effective_hours_per_day = hours_per_day if hours_per_day is not None else 19.0
+        total_available_hours = days_in_month * effective_hours_per_day
 
     month_start = datetime(yr, mo, 1)
     if mo == 12:
@@ -735,7 +782,7 @@ async def get_uptime(
         "year": yr,
         "month": mo,
         "days_in_month": days_in_month,
-        "hours_per_day": hours_per_day,
+        "hours_per_day": effective_hours_per_day,
         "location": location,
         "total_available_hours": round(total_available_hours, 2),
         "affected_downtime_hours": affected_downtime_hours,

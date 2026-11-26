@@ -60,6 +60,8 @@ _EXTRA_COLUMNS = {
     "unit_price":      "REAL",   # price paid per unit for THIS batch (stock-in)
     "avg_cost_before": "REAL",   # part's average unit cost before this movement
     "avg_cost_after":  "REAL",   # part's average unit cost after this movement
+    "kd_material_code": "VARCHAR(100)",  # snapshot so the movement retains the item's KD code
+    "kd_material_name": "VARCHAR(300)",  # snapshot so the movement retains the item's KD name
 }
 
 
@@ -104,11 +106,11 @@ async def _log_movement(
             (id, part_id, part_code, part_name, movement, quantity,
              qty_before, qty_after, reason, reference,
              performed_by_id, performed_by_name, created_at,
-             unit_price, avg_cost_before, avg_cost_after)
+             unit_price, avg_cost_before, avg_cost_after, kd_material_code, kd_material_name)
             VALUES (:id, :part_id, :part_code, :part_name, :movement, :quantity,
                     :qty_before, :qty_after, :reason, :reference,
                     :performed_by_id, :performed_by_name, :created_at,
-                    :unit_price, :avg_cost_before, :avg_cost_after)
+                    :unit_price, :avg_cost_before, :avg_cost_after, :kd_material_code, :kd_material_name)
         """),
         {
             "id":                 str(uuid4()),
@@ -127,6 +129,8 @@ async def _log_movement(
             "unit_price":         unit_price,
             "avg_cost_before":    avg_cost_before,
             "avg_cost_after":     avg_cost_after,
+            "kd_material_code":   getattr(part, "kd_material_code", None),
+            "kd_material_name":   getattr(part, "kd_material_name", None),
         }
     )
 
@@ -557,7 +561,8 @@ async def get_history(
                sm.reason, sm.reference,
                sm.performed_by_id, sm.performed_by_name, sm.created_at,
                sm.unit_price, sm.avg_cost_before, sm.avg_cost_after,
-               p.kd_material_code, p.kd_material_name
+               COALESCE(sm.kd_material_code, p.kd_material_code) AS kd_material_code,
+               COALESCE(sm.kd_material_name, p.kd_material_name) AS kd_material_name
         FROM stock_movements sm
         LEFT JOIN spare_parts p ON CAST(p.id AS TEXT) = sm.part_id
         {where}
@@ -584,7 +589,8 @@ async def get_part_history(
                    sm.reason, sm.reference,
                    sm.performed_by_id, sm.performed_by_name, sm.created_at,
                    sm.unit_price, sm.avg_cost_before, sm.avg_cost_after,
-                   p.kd_material_code, p.kd_material_name
+                   COALESCE(sm.kd_material_code, p.kd_material_code) AS kd_material_code,
+                   COALESCE(sm.kd_material_name, p.kd_material_name) AS kd_material_name
             FROM stock_movements sm
             LEFT JOIN spare_parts p ON CAST(p.id AS TEXT) = sm.part_id
             WHERE sm.part_id = :pid
@@ -628,7 +634,9 @@ async def export_history_excel(
     where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
     rows  = (await db.execute(
         text(f"""
-            SELECT sm.*, p.kd_material_code, p.kd_material_name
+            SELECT sm.*,
+                   COALESCE(sm.kd_material_code, p.kd_material_code) AS resolved_kd_material_code,
+                   COALESCE(sm.kd_material_name, p.kd_material_name) AS resolved_kd_material_name
             FROM stock_movements sm
             LEFT JOIN spare_parts p ON CAST(p.id AS TEXT) = sm.part_id
             {where}
@@ -673,8 +681,8 @@ async def export_history_excel(
             m["created_at"][:16].replace("T"," "),
             m["part_code"],
             m["part_name"],
-            m["kd_material_code"] or "",
-            m["kd_material_name"] or "",
+            m["resolved_kd_material_code"] or "",
+            m["resolved_kd_material_name"] or "",
             (m["movement"] or "").replace("_"," ").title(),
             f"{sign}{m['quantity']}",
             m["qty_before"],

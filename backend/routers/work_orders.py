@@ -74,6 +74,7 @@ class WOCreate(BaseModel):
     due_date:         Optional[str] = None
     estimated_hours:  Optional[float] = None
     affected_downtime: bool = True
+    source_work_order_id: Optional[str] = None
 
 class WOUpdate(BaseModel):
     status:           Optional[str] = None
@@ -149,6 +150,8 @@ def _wo_dict(wo: WorkOrder) -> dict:
         "created_at":   wo.created_at.isoformat()   if wo.created_at   else None,
         "updated_at":   wo.updated_at.isoformat()   if wo.updated_at   else None,
         "completed_at": wo.completed_at.isoformat() if wo.completed_at else None,
+        "source_work_order_id": str(wo.source_work_order_id) if getattr(wo, "source_work_order_id", None) else None,
+        "source_work_order_number": getattr(wo, "source_work_order_number", None),
         "is_deleted":   bool(getattr(wo, "is_deleted", False)),
         "deleted_at":   wo.deleted_at.isoformat()   if getattr(wo, "deleted_at", None)   else None,
         "deleted_by":   getattr(wo, "deleted_by", None),
@@ -670,6 +673,22 @@ async def get_work_order(wo_id: UUID, db: AsyncSession = Depends(get_db), _: Use
     return _wo_dict(await _get_wo(wo_id, db))
 
 
+@router.get("/{wo_id}/follow-up-tasks")
+async def list_follow_up_tasks(wo_id: UUID, db: AsyncSession = Depends(get_db), _: User = Depends(get_current_user)):
+    await _get_wo(wo_id, db)  # Verify the source work order exists.
+    result = await db.execute(
+        select(WorkOrder)
+        .where(WorkOrder.source_work_order_id == wo_id, WorkOrder.is_deleted == False)
+        .options(
+            selectinload(WorkOrder.asset),
+            selectinload(WorkOrder.assignments).selectinload(TaskAssignment.user),
+            selectinload(WorkOrder.photos),
+        )
+        .order_by(WorkOrder.created_at.desc())
+    )
+    return [_wo_dict(task) for task in result.scalars().all()]
+
+
 @router.post("/", status_code=201)
 async def create_work_order(
     body: WOCreate,
@@ -682,6 +701,32 @@ async def create_work_order(
     # so reading current_user.id again inside a re-invoked build() closure
     # would trigger an async-unsafe lazy reload.
 
+    source_work_order_id = None
+    source_work_order_number = None
+    task_description = body.description
+    if body.source_work_order_id:
+        if current_user.role != UserRole.admin:
+            raise HTTPException(403, "Only admins can create a linked maintenance task")
+        if body.type != "preventive":
+            raise HTTPException(422, "A work order follow-up must be a maintenance task")
+        try:
+            source_work_order_id = UUID(body.source_work_order_id)
+        except ValueError:
+            raise HTTPException(422, "Invalid source work order")
+        source_wo = await _get_wo(source_work_order_id, db)
+        if source_wo.is_deleted:
+            raise HTTPException(400, "Restore the source work order before creating a follow-up task")
+        if source_wo.type != WorkOrderType.corrective:
+            raise HTTPException(422, "Follow-up maintenance tasks can only be linked to a corrective work order")
+        if source_wo.asset_id != UUID(body.asset_id):
+            raise HTTPException(422, "The follow-up task must use the source work order's machine")
+        source_work_order_number = source_wo.wo_number
+        task_description = (
+            f"[FOLLOW-UP TO: {source_work_order_number}]\n"
+            f"Source work order ID: {source_work_order_id}\n\n"
+            f"{task_description or ''}"
+        )
+
     async def build(wo_number: str) -> WorkOrder:
         wo = WorkOrder(
             wo_number       = wo_number,
@@ -690,10 +735,12 @@ async def create_work_order(
             priority        = Priority(body.priority),
             status          = WorkOrderStatus.open,
             title           = body.title,
-            description     = body.description,
+            description     = task_description,
             estimated_hours = body.estimated_hours,
             affected_downtime = body.affected_downtime,
             created_by      = created_by_id,
+            source_work_order_id = source_work_order_id,
+            source_work_order_number = source_work_order_number,
         )
         if body.due_date:
             wo.due_date = datetime.fromisoformat(body.due_date.replace("Z",""))
@@ -750,7 +797,20 @@ async def update_work_order(
     if body.completed_at is not None and wo.status == WorkOrderStatus.completed:
         wo.completed_at = _resolve_completed_at(wo, body.completed_at)
     if body.affected_downtime is not None:
+        previous_affected_downtime = wo.affected_downtime
         wo.affected_downtime = body.affected_downtime
+        if previous_affected_downtime != body.affected_downtime:
+            # Keep the human-readable completion description in sync with
+            # the editable downtime classification. Update only the latest
+            # recorded line so earlier completion history remains intact.
+            description = wo.description or ""
+            matches = list(re.finditer(r"(?im)^\s*Downtime type\s*:\s*[^\r\n]*", description))
+            value = "Affected" if body.affected_downtime else "Non affected"
+            if matches:
+                latest = matches[-1]
+                wo.description = description[:latest.start()] + f"Downtime type : {value}" + description[latest.end():]
+            elif description:
+                wo.description = description.rstrip() + f"\nDowntime type : {value}\n"
     if body.assigned_to_user:
         wo.assigned_to_user = UUID(body.assigned_to_user)
     if body.asset_id:

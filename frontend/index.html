@@ -596,6 +596,7 @@ function buildLabelsHtml(items, layoutKey, settings={}){
 // two gaps between shifts (06:30–08:30 and 18:30–19:30) and the daily rest
 // break are all excluded from every downtime calculation below.
 const MY_TZ_OFFSET_MS = 8 * 3600 * 1000; // UTC+8, Malaysia has no daylight saving
+const MONTHLY_SHIFT_SCHEDULES = {};
 
 // Builds the true-UTC instant corresponding to a Malaysia-local wall-clock
 // date/time. JS's Date.UTC() correctly rolls day/month/year over if the
@@ -608,6 +609,39 @@ function myLocalInstant(y, m, d, hh, mm) {
 // Returns the 4 working windows (as true-UTC [start,end] Date pairs) that
 // are anchored on the Malaysia-local calendar day (y,m,d).
 function shiftWindowsForDay(y, m, d) {
+  const monthly=MONTHLY_SHIFT_SCHEDULES[`${y}-${String(m+1).padStart(2,'0')}`];
+  if(monthly){
+    const localTime=(text,anchor,rollover=false)=>{
+      if(!text)return null;
+      const [hh,mm]=text.split(':').map(Number);
+      let value=myLocalInstant(y,m,d,hh,mm);
+      if(rollover&&value<anchor)value=myLocalInstant(y,m,d+1,hh,mm);
+      return value;
+    };
+    const shifts=[{n:1,start:monthly.shift_start,end:monthly.shift_end}];
+    if(Number(monthly.shift_count)===2)shifts.push({n:2,start:monthly.shift2_start,end:monthly.shift2_end});
+    const windows=[];
+    shifts.forEach(shift=>{
+      if(!shift.start||!shift.end)return;
+      const start=localTime(shift.start,null),end=localTime(shift.end,start,true);
+      let cursor=start;
+      const breaks=[1,2].map(i=>{
+        const a=monthly[`shift${shift.n}_rest${i}_start`],b=monthly[`shift${shift.n}_rest${i}_end`];
+        if(!a||!b)return null;
+        const restStart=localTime(a,start,true),restEnd=localTime(b,restStart,true);
+        return [restStart,restEnd];
+      }).filter(Boolean).sort((a,b)=>a[0]-b[0]);
+      breaks.forEach(([restStart,restEnd])=>{
+        if(restStart>=end||restEnd<=cursor)return;
+        const clippedStart=restStart>cursor?restStart:cursor;
+        const clippedEnd=restEnd<end?restEnd:end;
+        if(clippedStart>cursor)windows.push([cursor,clippedStart]);
+        if(clippedEnd>cursor)cursor=clippedEnd;
+      });
+      if(end>cursor)windows.push([cursor,end]);
+    });
+    return windows;
+  }
   const dow = new Date(Date.UTC(y, m, d)).getUTCDay(); // 0=Sun..6=Sat
   const isFriday = dow === 5;
   const restStart = isFriday ? [13, 0] : [12, 30];
@@ -1428,6 +1462,8 @@ function MaintenanceAlertBoard(){
 function QRPage(){
   const requestUrl = window.location.origin + '/request';
   const qrUrl = 'https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=' + encodeURIComponent(requestUrl);
+  const selfFixedUrl = window.location.origin + '/self-fixed';
+  const selfFixedQrUrl = 'https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=' + encodeURIComponent(selfFixedUrl);
 
   const [assets,setAssets]=useState([]);
   const [loadingAssets,setLoadingAssets]=useState(true);
@@ -1467,6 +1503,17 @@ function QRPage(){
         <p style={{color:'#94a3b8',fontSize:'13px',margin:'4px 0 0'}}>One QR code for the entire factory, or a dedicated QR per machine that pre-fills the asset on the request form</p>
       </div>
       <div style={{display:'flex',gap:'24px',flexWrap:'wrap'}}>
+        <div className="card" style={{textAlign:'center',maxWidth:'340px',flex:'0 0 auto'}}>
+          <div style={{fontSize:'32px',marginBottom:'8px'}}>🛠️</div>
+          <h2 style={{fontWeight:800,color:'#1e293b',marginBottom:'4px',fontSize:'18px'}}>Operator Self-Fixed Case</h2>
+          <p style={{color:'#64748b',fontSize:'13px',marginBottom:'20px'}}>For operators to report cases they repaired themselves — no login needed</p>
+          <img src={selfFixedQrUrl} alt="Self-fixed case QR Code" style={{borderRadius:'12px',border:'1px solid #e2e8f0',marginBottom:'16px',width:'240px',height:'240px'}}/>
+          <div style={{fontSize:'11px',color:'#94a3b8',wordBreak:'break-all',marginBottom:'16px'}}>{selfFixedUrl}</div>
+          <div style={{display:'flex',gap:'10px',justifyContent:'center'}}>
+            <button className="btn btn-primary" onClick={()=>window.open('/self-fixed-qr','_blank')}>🖨️ Open Print View</button>
+            <a href={selfFixedUrl} target="_blank" style={{textDecoration:'none'}}><button className="btn btn-secondary">🔗 Open Form</button></a>
+          </div>
+        </div>
         {/* QR Card */}
         <div className="card" style={{textAlign:'center',maxWidth:'340px',flex:'0 0 auto'}}>
           <div style={{fontSize:'32px',marginBottom:'8px'}}>🔲</div>
@@ -2133,11 +2180,27 @@ function HistoryLog(){
   const [loading,setLoading]=useState(true);
   const [search,setSearch]=useState('');
   const [statusFilter,setStatusFilter]=useState('completed');
-  const [recordType,setRecordType]=useState('all'); // 'all' | 'corrective' | 'preventive'
+  const [recordType,setRecordType]=useState('all'); // 'all' | 'corrective' | 'preventive' | 'self_fixed'
   const [selected,setSelected]=useState(null);
   const [editing,setEditing]=useState(null);   // wo being edited
+  const [followUpTask,setFollowUpTask]=useState(null);
+  const [followUpTechnicians,setFollowUpTechnicians]=useState([]);
+  const [followUpTechLoading,setFollowUpTechLoading]=useState(false);
+  const [followUpSaving,setFollowUpSaving]=useState(false);
+  const [linkedFollowUpTasks,setLinkedFollowUpTasks]=useState([]);
+  const [linkedFollowUpLoading,setLinkedFollowUpLoading]=useState(false);
   const [editForm,setEditForm]=useState({});    // edit field values
   const [saving,setSaving]=useState(false);
+  useEffect(()=>{
+    if(!selected?.id){setLinkedFollowUpTasks([]);return;}
+    let active=true;
+    setLinkedFollowUpLoading(true);
+    api('/work-orders/'+selected.id+'/follow-up-tasks')
+      .then(tasks=>{if(active)setLinkedFollowUpTasks(tasks);})
+      .catch(()=>{if(active)setLinkedFollowUpTasks([]);})
+      .finally(()=>{if(active)setLinkedFollowUpLoading(false);});
+    return()=>{active=false;};
+  },[selected?.id]);
   const [dateFrom,setDateFrom]=useState('');
   const [dateTo,setDateTo]=useState('');
   const [locationFilter,setLocationFilter]=useState('');
@@ -2162,7 +2225,9 @@ function HistoryLog(){
   const [machineTimelineLoading,setMachineTimelineLoading]=useState(true);
   // ── Real-time uptime ──
   const [uptime,setUptime]=useState(null);
-  const [hoursPerDay,setHoursPerDay]=useState(19);
+  const [shiftModal,setShiftModal]=useState(false);
+  const [shiftSaving,setShiftSaving]=useState(false);
+  const [shiftForm,setShiftForm]=useState(()=>{const d=new Date();return {year:d.getFullYear(),month:d.getMonth()+1,shift_count:1,shift_start:'08:30',shift_end:'18:30',shift1_rest1_start:'12:30',shift1_rest1_end:'13:30',shift1_rest2_start:'',shift1_rest2_end:'',shift2_start:'19:30',shift2_end:'06:30',shift2_rest1_start:'00:30',shift2_rest1_end:'01:30',shift2_rest2_start:'',shift2_rest2_end:'',operating_hours:String(new Date(d.getFullYear(),d.getMonth()+1,0).getDate()*9)}});
   const [analysisTab,setAnalysisTab]=useState('uptime'); // 'uptime' | 'downtime' | 'by_machine' | 'by_root_cause' | 'mrr_summary' | 'mrr_autoline'
   // ── Right-click "view work orders" drill-down, for cases/hours cells ──
   const [drillMenu,setDrillMenu]=useState(null);     // {x,y,label,items?,fetchSpec?}
@@ -2287,7 +2352,7 @@ function HistoryLog(){
   }
   async function loadUptime(){
     try{
-      const qs=['hours_per_day='+(parseFloat(hoursPerDay)||19)];
+      const qs=[];
       if(locationFilter) qs.push('location='+encodeURIComponent(locationFilter));
       // The uptime endpoint reports a single month. Derive which one from
       // the shared date range filter (From Date wins, falling back to To
@@ -2301,6 +2366,37 @@ function HistoryLog(){
       }
       setUptime(await api('/analysis/uptime?'+qs.join('&')));
     }catch(e){}
+  }
+  async function saveShiftSchedule(e){
+    e.preventDefault();setShiftSaving(true);
+    try{
+      await api('/shift-schedules',{method:'PUT',body:JSON.stringify({...shiftForm,year:Number(shiftForm.year),month:Number(shiftForm.month),operating_hours:Number(shiftForm.operating_hours)})});
+      MONTHLY_SHIFT_SCHEDULES[`${shiftForm.year}-${String(shiftForm.month).padStart(2,'0')}`]={...shiftForm};
+      toast('Shift schedule saved for '+shiftForm.month+'/'+shiftForm.year);
+      setShiftModal(false);await loadUptime();
+    }catch(err){toast(err.message,'err');}finally{setShiftSaving(false);}
+  }
+  async function openShiftSchedule(){
+    const anchor=dateFrom||dateTo;const d=anchor?new Date(anchor+'T00:00:00'):new Date();
+    await loadShiftForm(d.getFullYear(),d.getMonth()+1);
+    setShiftModal(true);
+  }
+  function defaultShiftForm(year,month){return {year,month,shift_count:1,shift_start:'08:30',shift_end:'18:30',shift1_rest1_start:'12:30',shift1_rest1_end:'13:30',shift1_rest2_start:'',shift1_rest2_end:'',shift2_start:'19:30',shift2_end:'06:30',shift2_rest1_start:'00:30',shift2_rest1_end:'01:30',shift2_rest2_start:'',shift2_rest2_end:'',operating_hours:String(new Date(year,month,0).getDate()*9)};}
+  async function loadShiftForm(year,month){
+    const base=defaultShiftForm(year,month);
+    try{const rows=await api('/shift-schedules');const found=rows.find(x=>x.year===year&&x.month===month);setShiftForm(found?{...base,...found,shift_count:Number(found.shift_count||1),operating_hours:String(found.operating_hours),shift1_rest1_start:found.shift1_rest1_start||'',shift1_rest1_end:found.shift1_rest1_end||'',shift1_rest2_start:found.shift1_rest2_start||'',shift1_rest2_end:found.shift1_rest2_end||'',shift2_start:found.shift2_start||base.shift2_start,shift2_end:found.shift2_end||base.shift2_end,shift2_rest1_start:found.shift2_rest1_start||base.shift2_rest1_start,shift2_rest1_end:found.shift2_rest1_end||base.shift2_rest1_end,shift2_rest2_start:found.shift2_rest2_start||'',shift2_rest2_end:found.shift2_rest2_end||''}:base);}catch(e){setShiftForm(base);}
+  }
+  function renderShiftFields(n){
+    const startKey=n===1?'shift_start':'shift2_start';
+    const endKey=n===1?'shift_end':'shift2_end';
+    return <div style={{gridColumn:'1 / -1',border:'1px solid #e2e8f0',borderRadius:'10px',padding:'12px'}}>
+      <div style={{fontSize:'14px',fontWeight:800,color:'#334155',marginBottom:'10px'}}>Shift {n}</div>
+      <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:'10px'}}>
+        <div><label className="lbl">Shift {n} start</label><input className="inp" type="time" required value={shiftForm[startKey]||''} onChange={e=>setShiftForm({...shiftForm,[startKey]:e.target.value})}/></div>
+        <div><label className="lbl">Shift {n} end</label><input className="inp" type="time" required value={shiftForm[endKey]||''} onChange={e=>setShiftForm({...shiftForm,[endKey]:e.target.value})}/></div>
+        {[1,2].map(rest=>{const a=`shift${n}_rest${rest}_start`,b=`shift${n}_rest${rest}_end`;return <React.Fragment key={rest}><div><label className="lbl">Rest time {rest} start</label><input className="inp" type="time" value={shiftForm[a]||''} onChange={e=>setShiftForm({...shiftForm,[a]:e.target.value})}/></div><div><label className="lbl">Rest time {rest} end</label><input className="inp" type="time" value={shiftForm[b]||''} onChange={e=>setShiftForm({...shiftForm,[b]:e.target.value})}/></div></React.Fragment>;})}
+      </div>
+    </div>;
   }
   function toggleAssetSelect(id){
     setSelectedAssetIds(prev=>prev.includes(id)?prev.filter(x=>x!==id):[...prev,id]);
@@ -2370,8 +2466,8 @@ function HistoryLog(){
   useEffect(()=>{const t=setInterval(loadRootCauseAnalysis,30000);return()=>clearInterval(t);},[dateFrom,dateTo,rcLocations]);
   useEffect(()=>{loadLocations();loadAssetsList();},[]);
   useEffect(()=>{loadMachineTimeline();},[dateFrom,dateTo,selectedAssetIds]);
-  useEffect(()=>{loadUptime();},[hoursPerDay,locationFilter,dateFrom,dateTo]);
-  useEffect(()=>{const t=setInterval(loadUptime,60000);return()=>clearInterval(t);},[hoursPerDay,locationFilter,dateFrom,dateTo]); // refresh uptime every 60s
+  useEffect(()=>{loadUptime();},[locationFilter,dateFrom,dateTo]);
+  useEffect(()=>{const t=setInterval(loadUptime,60000);return()=>clearInterval(t);},[locationFilter,dateFrom,dateTo]); // refresh uptime every 60s
   useEffect(()=>{loadMrrSummary();loadMrrAutoline();},[mrrYear]);
   useEffect(()=>{loadMrrSnap();},[mrrSnapMonth,mrrSnapYear]);
   useWS('work_orders',()=>{load();loadAnalysis();loadMachineTimeline();loadUptime();loadMrrSummary();loadMrrAutoline();loadMrrSnap();if(isAdmin)loadDeleted();});
@@ -2385,7 +2481,8 @@ function HistoryLog(){
     const matchText = !s || w.wo_number.toLowerCase().includes(s) || w.title.toLowerCase().includes(s) || (w.asset?.name||'').toLowerCase().includes(s) || (w.description||'').toLowerCase().includes(s);
     const matchFrom = !dateFrom || toUTC(w.created_at) >= new Date(dateFrom);
     const matchTo   = !dateTo   || toUTC(w.created_at) <= new Date(dateTo+'T23:59:59');
-    const matchType = recordType==='all' || w.type===recordType;
+    const isSelfFixed=w.wo_number.startsWith('SF-')||w.title.startsWith('[Self Fixed]');
+    const matchType = recordType==='all' || (recordType==='self_fixed'?isSelfFixed:(!isSelfFixed&&w.type===recordType));
     const matchLocation = !locationFilter || w.asset?.location===locationFilter;
     return matchText && matchFrom && matchTo && matchType && matchLocation;
   });
@@ -2398,6 +2495,55 @@ function HistoryLog(){
       }
     }
     return '—';
+  }
+
+  async function openFollowUpTask(source){
+    const sourceLines=[`Follow-up from source work order ${source.wo_number}`,`Machine: ${source.asset?.name||'—'}${source.asset?.location?' — '+source.asset.location:''}`];
+    const sourceDescription=stripPhotoTags(source.description||'').trim();
+    if(sourceDescription)sourceLines.push('',sourceDescription);
+    setFollowUpTask({source_work_order_id:source.id,source_work_order_number:source.wo_number,
+      asset_id:source.asset?.id||source.asset_id,title:`Follow-up maintenance for ${source.asset?.name||'machine'}`,
+      description:sourceLines.join('\n'),priority:source.priority||'medium',due_date:'',tech_ids:[]});
+    setFollowUpTechLoading(true);
+    try{setFollowUpTechnicians(await api('/users/technicians'));}
+    catch(e){setFollowUpTechnicians([]);toast(e.message,'err');}
+    finally{setFollowUpTechLoading(false);}
+  }
+  function toggleFollowUpTech(id){
+    setFollowUpTask(prev=>({...prev,tech_ids:prev.tech_ids.includes(id)?prev.tech_ids.filter(x=>x!==id):[...prev.tech_ids,id]}));
+  }
+  async function submitFollowUpTask(){
+    if(!followUpTask)return;
+    if(!followUpTask.title.trim()){toast('Enter a maintenance task title','err');return;}
+    if(!followUpTask.tech_ids.length){toast('Select at least one technician','err');return;}
+    setFollowUpSaving(true);
+    try{
+      const task=await api('/work-orders/',{method:'POST',body:JSON.stringify({
+        asset_id:followUpTask.asset_id,type:'preventive',priority:followUpTask.priority,
+        title:'[TASK] '+followUpTask.title.trim(),description:followUpTask.description.trim(),
+        due_date:followUpTask.due_date?new Date(followUpTask.due_date).toISOString():null,
+        affected_downtime:false,source_work_order_id:followUpTask.source_work_order_id,
+      })});
+      await api('/work-orders/'+task.id+'/assign',{method:'POST',body:JSON.stringify({
+        user_ids:followUpTask.tech_ids,priority:followUpTask.priority,
+        due_date:followUpTask.due_date?new Date(followUpTask.due_date).toISOString():null,
+        notes:'Follow-up task for '+followUpTask.source_work_order_number,
+      })});
+      toast('Maintenance task '+task.wo_number+' created for '+followUpTask.source_work_order_number);
+      const linked=await api('/work-orders/'+followUpTask.source_work_order_id+'/follow-up-tasks');
+      setLinkedFollowUpTasks(linked);
+      setFollowUpTask(null);await load();
+    }catch(e){toast(e.message,'err');}
+    finally{setFollowUpSaving(false);}
+  }
+  async function openSourceWorkOrder(task){
+    if(!task.source_work_order_id)return;
+    try{const source=await api('/work-orders/'+task.source_work_order_id);setSelected({...source,_photos:extractPhotos(source)});}
+    catch(e){toast(e.message,'err');}
+  }
+  async function openFollowUpWorkOrder(task){
+    try{const followUp=await api('/work-orders/'+task.id);setSelected({...followUp,_photos:extractPhotos(followUp)});}
+    catch(e){toast(e.message,'err');}
   }
 
   // Writes a "Field   : value" line into the free-text description, replacing
@@ -2539,6 +2685,31 @@ function HistoryLog(){
       setImporting(false);
       e.target.value='';
     }
+  }
+
+  function workOrderShiftInfo(wo){
+    const stamp=toUTC(wo.completed_at||wo.created_at);
+    const local=new Date(stamp.getTime()+MY_TZ_OFFSET_MS);
+    const year=local.getUTCFullYear(),month=local.getUTCMonth()+1;
+    const monthName=new Date(Date.UTC(year,month-1,1)).toLocaleString('en',{month:'short',timeZone:'UTC'});
+    const setting=MONTHLY_SHIFT_SCHEDULES[`${year}-${String(month).padStart(2,'0')}`];
+    const timeRange=(a,b)=>a&&b?`${a}–${b}`:null;
+    if(!setting){
+      const isFriday=local.getUTCDay()===5;
+      return {monthLabel:`${monthName} ${year}`,source:'Legacy default (no monthly setting)',lines:[
+        `Shift 1 08:30–18:30 · Rest ${isFriday?'13:00–14:00':'12:30–13:30'}`,
+        'Shift 2 19:30–06:30 · Rest 00:30–01:30',
+      ]};
+    }
+    const count=Number(setting.shift_count||1);
+    const lines=[];
+    for(let n=1;n<=count;n++){
+      const start=n===1?setting.shift_start:setting.shift2_start;
+      const end=n===1?setting.shift_end:setting.shift2_end;
+      const breaks=[1,2].map(i=>timeRange(setting[`shift${n}_rest${i}_start`],setting[`shift${n}_rest${i}_end`])).filter(Boolean);
+      lines.push(`Shift ${n} ${start}–${end}${breaks.length?' · Rest '+breaks.join(', '):' · No rest times set'}`);
+    }
+    return {monthLabel:`${monthName} ${year}`,source:`Saved monthly setting · ${count} shift${count===1?'':'s'}`,lines};
   }
 
   return (
@@ -2739,16 +2910,8 @@ function HistoryLog(){
 
             {/* Editable hours/day + location-aware note */}
             <div style={{display:'flex',alignItems:'center',gap:'10px',marginTop:'12px',flexWrap:'wrap'}}>
-              <label style={{fontSize:'12px',color:'#475569',fontWeight:600,display:'flex',alignItems:'center',gap:'6px'}}>
-                Operating hours/day:
-                <input
-                  type="number" min="1" max="24" step="0.5"
-                  value={hoursPerDay}
-                  onChange={e=>setHoursPerDay(e.target.value)}
-                  style={{width:'70px',padding:'4px 8px',borderRadius:'6px',border:'1px solid #cbd5e1',fontSize:'13px',fontWeight:700,textAlign:'center'}}
-                />
-                h
-              </label>
+              {user&&(user.role==='admin'||user.role==='manager')&&<button className="btn btn-secondary" onClick={openShiftSchedule} style={{padding:'6px 10px'}}>⚙ Set monthly shift &amp; hours</button>}
+              <span style={{fontSize:'12px',color:'#475569',fontWeight:600}}>Available operating hours use the saved monthly total.</span>
               {locationFilter&&<span style={{fontSize:'11px',background:'#eff6ff',color:'#2563eb',padding:'3px 10px',borderRadius:'999px',fontWeight:600}}>📍 Scoped to: {locationFilter}</span>}
               {!locationFilter&&<span style={{fontSize:'11px',color:'#94a3b8'}}>💡 Use the Location filter above to scope uptime to a specific production line</span>}
             </div>
@@ -2773,6 +2936,21 @@ function HistoryLog(){
           </div>
         );
       })()}
+
+      {shiftModal&&<Modal title="Monthly production shift" onClose={()=>setShiftModal(false)}>
+        <form onSubmit={saveShiftSchedule}>
+          <p style={{fontSize:'13px',color:'#64748b',marginTop:0}}>Settings apply only to the selected month. Auto-calculated downtime in that month uses this shift window; other months and manually entered downtime values stay unchanged.</p>
+          <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:'12px'}}>
+            <div><label className="lbl">Year</label><input className="inp" type="number" min="2000" max="2100" value={shiftForm.year} onChange={e=>setShiftForm({...shiftForm,year:e.target.value})} onBlur={e=>{if(Number(e.target.value)>=2000)loadShiftForm(Number(e.target.value),Number(shiftForm.month));}}/></div>
+            <div><label className="lbl">Month</label><select className="inp" value={shiftForm.month} onChange={e=>loadShiftForm(Number(shiftForm.year),Number(e.target.value))}>{Array.from({length:12},(_,i)=><option key={i+1} value={i+1}>{new Date(2000,i,1).toLocaleString('en',{month:'long'})}</option>)}</select></div>
+            <div style={{gridColumn:'1 / -1'}}><label className="lbl">Number of shifts</label><select className="inp" value={shiftForm.shift_count} onChange={e=>setShiftForm({...shiftForm,shift_count:Number(e.target.value)})}><option value={1}>1 shift</option><option value={2}>2 shifts</option></select></div>
+            {renderShiftFields(1)}
+            {Number(shiftForm.shift_count)===2&&renderShiftFields(2)}
+            <div style={{gridColumn:'1 / -1'}}><label className="lbl">Total operating hours for this month</label><input className="inp" type="number" min="0.1" max="1000" step="0.1" required value={shiftForm.operating_hours} onChange={e=>setShiftForm({...shiftForm,operating_hours:e.target.value})}/></div>
+          </div>
+          <div style={{display:'flex',justifyContent:'flex-end',gap:'8px',marginTop:'18px'}}><button type="button" className="btn btn-secondary" onClick={()=>setShiftModal(false)}>Cancel</button><button className="btn btn-primary" disabled={shiftSaving}>{shiftSaving?'Saving…':'Save month settings'}</button></div>
+        </form>
+      </Modal>}
 
       {analysisTab==='downtime'&&(
       <div className="card" style={{marginBottom:'16px'}}>
@@ -3336,6 +3514,7 @@ function HistoryLog(){
           ['all','All Records'],
           ['corrective','🔧 Machine Repair Request'],
           ['preventive','🗓️ Maintenance Task'],
+          ['self_fixed','🛠️ Self-Fixed Cases'],
         ].map(([val,label])=>(
           <button key={val}
             onClick={()=>setRecordType(val)}
@@ -3355,7 +3534,10 @@ function HistoryLog(){
         <div className="card" style={{padding:0}}>
           <div style={{overflow:'auto',maxHeight:'calc(100vh - 320px)',minHeight:'200px'}}><table className="resizable-table">
             <thead><tr>
-              {['WO #','Machine','Category / Title','Operator','Status','Root Cause','Downtime Type','Downtime','Request Date','Completed','Photos','Details'].map(h=><th key={h} style={h==='Details'?{position:'sticky',top:0,right:0,zIndex:3}:{position:'sticky',top:0,zIndex:1}}>{h}<ColResizer/></th>)}
+              {(recordType==='self_fixed'
+                ?['SF #','Operator','Machine location','Machine name','Problem','Issue started','Repaired at','Repair performed','Additional repair details','Photos','Actions']
+                :['WO #','Machine','Category / Title','Operator','Status','Root Cause','Downtime Type','Downtime','Request Date','Completed','Shift Setting','Photos','Details']
+              ).map(h=><th key={h} style={h==='Details'||h==='Actions'?{position:'sticky',top:0,right:0,zIndex:3}:{position:'sticky',top:0,zIndex:1}}>{h}<ColResizer/></th>)}
             </tr></thead>
             <tbody>{filtered.map(w=>{
               const isReq=w.title.startsWith('[Request]');
@@ -3363,8 +3545,32 @@ function HistoryLog(){
               const category=parseField(w.description,'Category');
               const rootCause=parseField(w.description,'Root cause');
               const actualHrs=w.actual_hours?w.actual_hours+'h':calcDowntime(w.created_at,w.completed_at,w.held_hours).display;
+              const shiftInfo=workOrderShiftInfo(w);
               const photos=allPhotos(w);
               const rowBg=w.status==='completed'?'#f0fdf4':w.status==='open'?'#fefce8':'#fff';
+              if(recordType==='self_fixed'){
+                const repairPerformed=parseField(w.description,'Repair performed');
+                const repairDetails=parseField(w.description,'Repair details');
+                return (
+                  <tr key={w.id} className="history-row-completed">
+                    <td><span style={{fontFamily:'monospace',color:'#7c3aed',fontSize:'12px',fontWeight:700}}>{w.wo_number}</span></td>
+                    <td style={{fontSize:'12px'}}>{parseField(w.description,'Submitted by')}</td>
+                    <td style={{fontSize:'12px',whiteSpace:'nowrap'}}>{parseField(w.description,'Machine location')}</td>
+                    <td style={{fontWeight:600,whiteSpace:'nowrap'}}>{w.asset?.name||'—'}</td>
+                    <td style={{minWidth:'220px',maxWidth:'340px',whiteSpace:'normal'}}>{parseField(w.description,'Problem')}</td>
+                    <td style={{fontSize:'12px',whiteSpace:'nowrap'}}>{w.created_at?fmtDate(w.created_at):'—'}</td>
+                    <td style={{fontSize:'12px',whiteSpace:'nowrap'}}>{w.completed_at?fmtDate(w.completed_at):'—'}</td>
+                    <td style={{fontSize:'12px',minWidth:'150px'}}>{repairPerformed}</td>
+                    <td style={{fontSize:'12px',minWidth:'160px',whiteSpace:'normal'}}>{repairDetails}</td>
+                    <td>{photos.length>0?<button className="btn btn-secondary" style={{fontSize:'11px',padding:'3px 8px'}} onClick={()=>setSelected({...w,_photos:photos})}>📷 {photos.length}</button>:'—'}</td>
+                    <td style={{position:'sticky',right:0,background:rowBg}}><div style={{display:'flex',gap:'4px'}}>
+                      <button className="btn btn-secondary" style={{fontSize:'11px',padding:'3px 8px'}} onClick={()=>setSelected({...w,_photos:photos})}>View</button>
+                      {isAdmin&&<button className="btn btn-primary" style={{fontSize:'11px',padding:'3px 8px'}} onClick={()=>openEdit(w)}>✏️ Edit</button>}
+                      {isAdmin&&<button className="btn btn-secondary" style={{fontSize:'11px',padding:'3px 8px',color:'#dc2626'}} onClick={()=>openDelete(w)}>🗑️ Delete</button>}
+                    </div></td>
+                  </tr>
+                );
+              }
               return (
                 <tr key={w.id} className={w.status==='completed'?'history-row-completed':w.status==='open'?'history-row-open':''}>
                   <td><span style={{fontFamily:'monospace',color:'#2563eb',fontSize:'12px',fontWeight:700}}>{w.wo_number}</span></td>
@@ -3377,6 +3583,10 @@ function HistoryLog(){
                   <td style={{fontWeight:600,color:'#b45309'}}>{actualHrs}</td>
                   <td style={{color:'#64748b',fontSize:'12px',whiteSpace:'nowrap'}}>{fmtDate(w.created_at)}</td>
                   <td style={{color:'#64748b',fontSize:'12px',whiteSpace:'nowrap'}}>{w.completed_at?fmtDate(w.completed_at):'—'}</td>
+                  <td style={{minWidth:'250px',maxWidth:'330px',fontSize:'11px',color:'#475569',lineHeight:1.5}} title={`${shiftInfo.monthLabel} · ${shiftInfo.source}`}>
+                    <div style={{fontWeight:700,color:'#334155',marginBottom:'2px'}}>{shiftInfo.monthLabel} · {shiftInfo.source}</div>
+                    {shiftInfo.lines.map((line,i)=><div key={i}>{line}</div>)}
+                  </td>
                   <td>
                     {photos.length>0
                       ?<button className="btn btn-secondary" style={{fontSize:'11px',padding:'3px 8px'}} onClick={()=>setSelected({...w,_photos:photos})}>📷 {photos.length}</button>
@@ -3398,9 +3608,38 @@ function HistoryLog(){
       )}
 
       {/* Detail modal */}
-      {selected&&(
+      {selected&&(selected.wo_number.startsWith('SF-')||selected.title.startsWith('[Self Fixed]'))?(
+        <Modal title="Self-Fixed Case Details" onClose={()=>setSelected(null)} large>
+          {isAdmin&&<div style={{display:'flex',justifyContent:'flex-end',marginBottom:'12px'}}>
+            <button className="btn btn-primary" onClick={()=>openFollowUpTask(selected)}>＋ Create Maintenance Task</button>
+          </div>}
+          {(linkedFollowUpLoading||linkedFollowUpTasks.length>0)&&<div style={{background:'#eff6ff',border:'1px solid #bfdbfe',borderRadius:'9px',padding:'11px 13px',marginBottom:'14px'}}>
+            <div style={{fontWeight:700,fontSize:'13px',color:'#1e3a8a',marginBottom:'6px'}}>Related Maintenance Tasks</div>
+            {linkedFollowUpLoading?<div style={{fontSize:'12px',color:'#64748b'}}>Loading linked tasks…</div>:linkedFollowUpTasks.map(task=><div key={task.id} style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:'10px',padding:'5px 0',fontSize:'12px'}}>
+              <span><strong>{task.wo_number}</strong> — {task.title.replace(/^\[TASK\]\s*/,'')} · <Badge value={task.status}/></span>
+              <button className="btn btn-secondary" style={{fontSize:'11px',padding:'3px 8px',flexShrink:0}} onClick={()=>openFollowUpWorkOrder(task)}>Open task</button>
+            </div>)}
+          </div>}
+          <div className="section-title">Operator Report</div>
+          <div style={{background:'#f8fafc',borderRadius:'10px',padding:'14px',fontSize:'13px',lineHeight:1.8}}>
+            <div><strong>Name:</strong> {parseField(selected.description,'Submitted by')}</div>
+            <div><strong>Machine location:</strong> {parseField(selected.description,'Machine location')}</div>
+            <div><strong>Machine name:</strong> {selected.asset?.name||'—'}</div>
+            <div><strong>Problem:</strong> {parseField(selected.description,'Problem')}</div>
+            <div><strong>Issue started:</strong> {selected.created_at?fmtDT(selected.created_at):'—'}</div>
+            <div><strong>Repaired at:</strong> {selected.completed_at?fmtDT(selected.completed_at):'—'}</div>
+            <div><strong>What did you fix:</strong> {parseField(selected.description,'Repair performed')}</div>
+            {parseField(selected.description,'Repair details')!=='—'&&<div><strong>Additional repair details:</strong> {parseField(selected.description,'Repair details')}</div>}
+          </div>
+          {selected._photos&&selected._photos.length>0&&<div style={{marginTop:'16px'}}>
+            <div className="section-title">Photos uploaded by operator</div>
+            <PhotoViewer photos={selected._photos}/>
+          </div>}
+        </Modal>
+      ):selected&&(
         <Modal title={selected.wo_number+' — '+( selected.asset?.name||'—')} onClose={()=>setSelected(null)} large>
-          <div style={{display:'flex',justifyContent:'flex-end',marginBottom:'10px'}}>
+          <div style={{display:'flex',justifyContent:'flex-end',gap:'8px',marginBottom:'10px'}}>
+            {isAdmin&&selected.type==='corrective'&&<button className="btn btn-primary" onClick={()=>openFollowUpTask(selected)}>＋ Create Maintenance Task</button>}
             <button className="btn btn-secondary" style={{fontSize:'12px'}} onClick={()=>downloadFile('/work-orders/'+selected.id+'/export/mrr','MRR_'+selected.wo_number+'.xlsx')}>📄 Export MRR Form</button>
           </div>
           {selected.is_deleted&&<div style={{background:'#fef2f2',border:'1px solid #fecaca',color:'#991b1b',borderRadius:'8px',padding:'10px 14px',fontSize:'13px',marginBottom:'14px'}}>
@@ -3409,18 +3648,33 @@ function HistoryLog(){
           {selected.status==='cancelled'&&<div style={{background:'#f1f5f9',border:'1px solid #e2e8f0',color:'#475569',borderRadius:'8px',padding:'10px 14px',fontSize:'13px',marginBottom:'14px'}}>
             🚫 <strong>Cancelled</strong>{selected.cancel_reason&&<span> — “{selected.cancel_reason}”</span>}
           </div>}
+          {(linkedFollowUpLoading||linkedFollowUpTasks.length>0)&&<div style={{background:'#eff6ff',border:'1px solid #bfdbfe',borderRadius:'9px',padding:'11px 13px',marginBottom:'14px'}}>
+            <div style={{fontWeight:700,fontSize:'13px',color:'#1e3a8a',marginBottom:'6px'}}>Related Maintenance Tasks</div>
+            {linkedFollowUpLoading?<div style={{fontSize:'12px',color:'#64748b'}}>Loading linked tasks…</div>:linkedFollowUpTasks.map(task=><div key={task.id} style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:'10px',padding:'5px 0',fontSize:'12px'}}>
+              <span><strong>{task.wo_number}</strong> — {task.title.replace(/^\[TASK\]\s*/,'')} · <Badge value={task.status}/></span>
+              <button className="btn btn-secondary" style={{fontSize:'11px',padding:'3px 8px',flexShrink:0}} onClick={()=>openFollowUpWorkOrder(task)}>Open task</button>
+            </div>)}
+          </div>}
           <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:'20px'}}>
             <div>
               <div className="section-title">Work Order Details</div>
               <div style={{background:'#f8fafc',borderRadius:'10px',padding:'14px',fontSize:'13px',lineHeight:1.8,marginBottom:'12px'}}>
                 <div><strong>WO Number:</strong> {selected.wo_number}</div>
                 <div><strong>Machine:</strong> {selected.asset?.name||'—'} ({selected.asset?.asset_code||'—'})</div>
+                {selected.source_work_order_id&&<div style={{padding:'7px 0',borderTop:'1px solid #e2e8f0',borderBottom:'1px solid #e2e8f0'}}>
+                  <strong>Follow-up to:</strong> {selected.source_work_order_number||'Source work order'}<br/>
+                  <button className="btn btn-secondary" style={{fontSize:'11px',padding:'3px 8px',marginTop:'4px'}} onClick={()=>openSourceWorkOrder(selected)}>Open source work order</button>
+                </div>}
                 <div><strong>Status:</strong> <Badge value={selected.status}/></div>
                 <div><strong>Priority:</strong> <Badge value={selected.priority}/></div>
                 <div><strong>Type:</strong> <Badge value={selected.type}/></div>
                 <div><strong>Downtime Type:</strong> <Badge value={selected.affected_downtime===false?'non_affected':'affected'}/></div>
                 <div><strong>Request Date:</strong> {fmtDT(selected.created_at)}</div>
                 <div><strong>Completed:</strong> {selected.completed_at?fmtDT(selected.completed_at):'Not completed'}</div>
+                <div style={{marginTop:'6px',paddingTop:'6px',borderTop:'1px solid #e2e8f0'}}>
+                  <strong>Shift Setting ({workOrderShiftInfo(selected).monthLabel}):</strong> {workOrderShiftInfo(selected).source}
+                  {workOrderShiftInfo(selected).lines.map((line,i)=><div key={i} style={{paddingLeft:'8px'}}>{line}</div>)}
+                </div>
                 <div><strong>Actual Hours:</strong> {selected.actual_hours?selected.actual_hours+'h':calcDowntime(selected.created_at,selected.completed_at,selected.held_hours).display}</div>
               </div>
               <div className="section-title">Full Description</div>
@@ -3442,6 +3696,37 @@ function HistoryLog(){
           </div>
         </Modal>
       )}
+
+      {followUpTask&&<Modal title="Create Maintenance Task" onClose={()=>!followUpSaving&&setFollowUpTask(null)} large>
+        <div style={{padding:'10px 12px',background:'#eef2ff',border:'1px solid #c7d2fe',borderRadius:'9px',fontSize:'13px',color:'#3730a3',marginBottom:'14px'}}>
+          This task will be linked to source work order <strong>{followUpTask.source_work_order_number}</strong> and its operator report will be included in the task notes.
+        </div>
+        <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:'18px'}}>
+          <div style={{display:'grid',gap:'12px'}}>
+            <div><label className="lbl">Machine / Asset</label><div className="inp" style={{background:'#f8fafc'}}>{selected?.asset?.name||'—'}{selected?.asset?.location?' — '+selected.asset.location:''}</div></div>
+            <div><label className="lbl">Task Title</label><input className="inp" maxLength={255} value={followUpTask.title} onChange={e=>setFollowUpTask({...followUpTask,title:e.target.value})}/></div>
+            <div><label className="lbl">Description / Instructions</label><textarea className="inp" rows={8} value={followUpTask.description} onChange={e=>setFollowUpTask({...followUpTask,description:e.target.value})}/></div>
+            <div><label className="lbl">Priority</label><select className="inp" value={followUpTask.priority} onChange={e=>setFollowUpTask({...followUpTask,priority:e.target.value})}>{['low','medium','high','critical'].map(p=><option key={p} value={p}>{p.charAt(0).toUpperCase()+p.slice(1)}</option>)}</select></div>
+            <div><label className="lbl">Due Date</label><input type="datetime-local" className="inp" value={followUpTask.due_date} onChange={e=>setFollowUpTask({...followUpTask,due_date:e.target.value})}/></div>
+          </div>
+          <div>
+            <label className="lbl">Assign Technicians {followUpTask.tech_ids.length>0&&<span style={{color:'#2563eb',fontWeight:700}}>({followUpTask.tech_ids.length} selected)</span>}</label>
+            {followUpTechLoading?<Spinner/>:followUpTechnicians.length===0
+              ?<div style={{color:'#dc2626',fontSize:'13px',padding:'10px',background:'#fef2f2',borderRadius:'8px'}}>No technicians are available to assign this task.</div>
+              :<div style={{display:'flex',flexDirection:'column',gap:'6px',maxHeight:'320px',overflowY:'auto',border:'1px solid #e2e8f0',borderRadius:'10px',padding:'6px'}}>
+                {followUpTechnicians.map(t=>{const checked=followUpTask.tech_ids.includes(t.id);return <label key={t.id} style={{display:'flex',alignItems:'center',gap:'10px',padding:'8px 10px',borderRadius:'8px',cursor:'pointer',background:checked?'#eff6ff':'transparent'}}>
+                  <input type="checkbox" checked={checked} onChange={()=>toggleFollowUpTech(t.id)} style={{width:'16px',height:'16px',accentColor:'#2563eb',cursor:'pointer'}}/>
+                  <div style={{flex:1}}><div style={{fontWeight:700,fontSize:'13px',color:'#1e293b'}}>{t.name}</div><div style={{fontSize:'11px',color:'#64748b',textTransform:'capitalize'}}>{t.role}</div></div>
+                  {checked&&<span style={{fontSize:'11px',color:'#2563eb',fontWeight:700}}>✓</span>}
+                </label>;})}
+              </div>}
+          </div>
+        </div>
+        <div style={{display:'flex',gap:'10px',marginTop:'18px'}}>
+          <button className="btn btn-primary" style={{flex:1}} onClick={submitFollowUpTask} disabled={followUpSaving||followUpTechLoading||!followUpTask.tech_ids.length}>{followUpSaving?'Creating…':'Create & Assign Maintenance Task'}</button>
+          <button className="btn btn-secondary" style={{flex:1}} onClick={()=>setFollowUpTask(null)} disabled={followUpSaving}>Cancel</button>
+        </div>
+      </Modal>}
 
       {/* ── Edit Modal (admin only) ── */}
       {editing&&(()=>{
@@ -5924,12 +6209,17 @@ const NAV=[
 
 function App(){
   const [user,setUser]=useState(null);
+  const [,setShiftRevision]=useState(0);
   const [page,setPage]=useState('dashboard');
   const [sidebarCollapsed,setSidebarCollapsed]=useState(()=>localStorage.getItem('cmms_sidebar_collapsed')==='1');
   useEffect(()=>{
     const token=localStorage.getItem('cmms_token');
     if(token) api('/auth/me').then(setUser).catch(()=>localStorage.removeItem('cmms_token'));
   },[]);
+  useEffect(()=>{
+    if(!user||user.role==='viewer')return;
+    api('/shift-schedules').then(rows=>{rows.forEach(s=>{MONTHLY_SHIFT_SCHEDULES[`${s.year}-${String(s.month).padStart(2,'0')}`]=s;});setShiftRevision(v=>v+1);}).catch(()=>{});
+  },[user]);
   function toggleSidebar(){
     setSidebarCollapsed(prev=>{
       const next=!prev;

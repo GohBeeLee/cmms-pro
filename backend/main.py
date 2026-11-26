@@ -18,7 +18,7 @@ from sqlalchemy import select, text, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-from db import engine, Base, get_db, settings
+from db import engine, Base, get_db, settings, AsyncSessionLocal
 from models import PMSchedule, User, UserRole
 from websocket_manager import ws_manager
 from auth import router as auth_router, hash_password, forbid_viewer, require_roles
@@ -33,6 +33,8 @@ from routers.export_import import router as data_router
 from routers.users import router as users_router
 from routers.stock import router as stock_router
 from routers.analysis import router as analysis_router
+from routers.shift_schedules import router as shift_schedules_router
+from routers.self_fixed_cases import router as self_fixed_cases_router
 import backup
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s: %(message)s')
@@ -92,6 +94,10 @@ async def ensure_schema_updates():
             await conn.execute(text("ALTER TABLE work_orders ADD COLUMN gf_overlap_hours FLOAT NOT NULL DEFAULT 0"))
         if "gf_overlap_started_at" not in names:
             await conn.execute(text("ALTER TABLE work_orders ADD COLUMN gf_overlap_started_at DATETIME"))
+        if "source_work_order_id" not in names:
+            await conn.execute(text("ALTER TABLE work_orders ADD COLUMN source_work_order_id UUID"))
+        if "source_work_order_number" not in names:
+            await conn.execute(text("ALTER TABLE work_orders ADD COLUMN source_work_order_number VARCHAR(30)"))
         asset_columns = (await conn.execute(text("PRAGMA table_info(assets)"))).mappings().all()
         asset_names = {col["name"] for col in asset_columns}
         if "downtime_divisor" not in asset_names:
@@ -122,6 +128,24 @@ async def ensure_schema_updates():
         user_names = {col["name"] for col in user_columns}
         if "is_present" not in user_names:
             await conn.execute(text("ALTER TABLE users ADD COLUMN is_present BOOLEAN NOT NULL DEFAULT 1"))
+        schedule_columns = (await conn.execute(text("PRAGMA table_info(monthly_shift_schedules)"))).mappings().all()
+        schedule_names = {col["name"] for col in schedule_columns}
+        schedule_updates = {
+            "shift_count": "INTEGER NOT NULL DEFAULT 1",
+            "shift1_rest1_start": "VARCHAR(5)",
+            "shift1_rest1_end": "VARCHAR(5)",
+            "shift1_rest2_start": "VARCHAR(5)",
+            "shift1_rest2_end": "VARCHAR(5)",
+            "shift2_start": "VARCHAR(5)",
+            "shift2_end": "VARCHAR(5)",
+            "shift2_rest1_start": "VARCHAR(5)",
+            "shift2_rest1_end": "VARCHAR(5)",
+            "shift2_rest2_start": "VARCHAR(5)",
+            "shift2_rest2_end": "VARCHAR(5)",
+        }
+        for name, definition in schedule_updates.items():
+            if name not in schedule_names:
+                await conn.execute(text(f"ALTER TABLE monthly_shift_schedules ADD COLUMN {name} {definition}"))
 
 
 DEFAULT_ADMIN_EMAIL    = "admin@cmms.com"
@@ -173,6 +197,19 @@ async def lifespan(app: FastAPI):
         await conn.run_sync(Base.metadata.create_all)
     await ensure_schema_updates()
     await ensure_default_admin()
+    from routers.analysis import MONTHLY_SHIFT_SCHEDULES
+    from models import MonthlyShiftSchedule
+    async with AsyncSessionLocal() as db:
+        schedules = (await db.execute(select(MonthlyShiftSchedule))).scalars().all()
+        MONTHLY_SHIFT_SCHEDULES.update({(s.year, s.month): {
+            "shift_count": s.shift_count or 1,
+            "shift_start": s.shift_start, "shift_end": s.shift_end,
+            "shift1_rest1_start": s.shift1_rest1_start, "shift1_rest1_end": s.shift1_rest1_end,
+            "shift1_rest2_start": s.shift1_rest2_start, "shift1_rest2_end": s.shift1_rest2_end,
+            "shift2_start": s.shift2_start, "shift2_end": s.shift2_end,
+            "shift2_rest1_start": s.shift2_rest1_start, "shift2_rest1_end": s.shift2_rest1_end,
+            "shift2_rest2_start": s.shift2_rest2_start, "shift2_rest2_end": s.shift2_rest2_end,
+        } for s in schedules})
     logger.info("Database tables ready")
     await ws_manager.startup()
     scheduler.add_job(run_pm_check, "interval", hours=1, id="pm_check")
@@ -211,6 +248,8 @@ app.include_router(data_router)        # export + import (Excel)
 app.include_router(users_router)       # technician list for assignment
 app.include_router(stock_router)       # stock in/out + history
 app.include_router(analysis_router)    # work order downtime analysis
+app.include_router(shift_schedules_router)
+app.include_router(self_fixed_cases_router)
 
 
 # ── WebSocket ─────────────────────────────────────────────────────────────
@@ -354,6 +393,24 @@ async def serve_frontend():
 async def serve_request_form(asset_id: str = None):
     path = os.path.join(FRONTEND_DIR, "request.html")
     return FileResponse(path) if os.path.exists(path) else HTMLResponse("<h2>Request form not found.</h2>")
+
+@app.get("/self-fixed", include_in_schema=False)
+async def serve_self_fixed_form():
+    path = os.path.join(FRONTEND_DIR, "self-fixed.html")
+    return FileResponse(path) if os.path.exists(path) else HTMLResponse("<h2>Self-fixed case form not found.</h2>")
+
+@app.get("/self-fixed-qr", include_in_schema=False)
+async def serve_self_fixed_qr(request: Request):
+    path = str(app.url_path_for("serve_self_fixed_form")).rstrip("/")
+    scheme = request.headers.get("x-forwarded-proto", request.url.scheme)
+    host = request.headers.get("x-forwarded-host", request.headers.get("host", request.url.netloc))
+    url = f"{scheme}://{host}{path}"
+    html = f"""<!DOCTYPE html><html><head><meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/><title>Self-Fixed Case QR Code</title>
+<style>body{{font-family:sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;background:#f8fafc;margin:0;padding:16px;box-sizing:border-box}}.box{{background:#fff;border-radius:16px;padding:32px;text-align:center;box-shadow:0 4px 20px rgba(0,0,0,.08);max-width:380px;width:100%;box-sizing:border-box}}h1{{color:#1e293b;font-size:20px;margin-bottom:4px}}p{{color:#64748b;font-size:13px;margin-bottom:20px}}img{{border-radius:12px;border:1px solid #e2e8f0;margin-bottom:16px;max-width:100%;height:auto}}.url{{font-size:11px;color:#94a3b8;word-break:break-all;margin-bottom:20px}}button{{background:#2563eb;color:#fff;border:none;padding:12px 28px;border-radius:10px;font-size:15px;font-weight:600;cursor:pointer}}@media print{{button{{display:none}}body{{background:#fff}}}}</style></head>
+<body><div class="box"><h1>&#128736; Operator Self-Fixed Case</h1><p>Scan to report a machine case you repaired yourself — no login needed</p>
+<img src="https://api.qrserver.com/v1/create-qr-code/?size=280x280&amp;data={url}" width="280" height="280" alt="QR code"/><div class="url">{url}</div><button onclick="window.print()">&#128438; Print QR Code</button></div></body></html>"""
+    return HTMLResponse(html)
 
 @app.get("/stock-out", include_in_schema=False)
 async def serve_stockout_form():

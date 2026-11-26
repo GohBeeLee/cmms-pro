@@ -119,6 +119,12 @@ class WorkOrder(Base):
     actual_hours: Mapped[float | None] = mapped_column(Float)
     affected_downtime: Mapped[bool] = mapped_column(Boolean, default=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # Maintenance follow-up created from a completed breakdown/self-fixed case.
+    # The source number is retained as a readable snapshot for audit/history.
+    source_work_order_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("work_orders.id"), nullable=True, index=True
+    )
+    source_work_order_number: Mapped[str | None] = mapped_column(String(30), nullable=True)
     # Downtime-pause tracking for the "on_hold" status — while a work order
     # is on hold, elapsed time shouldn't count against its downtime. When it
     # goes on hold, hold_started_at records when; when it leaves on_hold
@@ -171,6 +177,28 @@ class WorkOrder(Base):
     assignments: Mapped[list["TaskAssignment"]] = relationship(back_populates="work_order")
     parts_used: Mapped[list["PartsUsed"]] = relationship(back_populates="work_order")
     photos: Mapped[list["WorkOrderPhoto"]] = relationship(back_populates="work_order", cascade="all, delete-orphan")
+
+
+class MonthlyShiftSchedule(Base):
+    __tablename__ = "monthly_shift_schedules"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    year: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    month: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    shift_start: Mapped[str] = mapped_column(String(5), nullable=False)
+    shift_end: Mapped[str] = mapped_column(String(5), nullable=False)
+    shift_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    shift1_rest1_start: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    shift1_rest1_end: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    shift1_rest2_start: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    shift1_rest2_end: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    shift2_start: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    shift2_end: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    shift2_rest1_start: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    shift2_rest1_end: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    shift2_rest2_start: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    shift2_rest2_end: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    operating_hours: Mapped[float] = mapped_column(Float, nullable=False)
 
 
 class WorkOrderPhoto(Base):
